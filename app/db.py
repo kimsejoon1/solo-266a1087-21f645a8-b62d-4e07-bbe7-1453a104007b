@@ -16,6 +16,12 @@ CREATE TABLE IF NOT EXISTS documents (
     id            INTEGER PRIMARY KEY AUTOINCREMENT,
     original_text TEXT NOT NULL,
     revision      INTEGER NOT NULL DEFAULT 0,
+    -- active：正常稿；split：已被拆分的旧稿，只供回查
+    status        TEXT NOT NULL DEFAULT 'active'
+                  CHECK (status IN ('active', 'split')),
+    split_from    INTEGER REFERENCES documents(id),  -- 新稿记录其来源旧稿
+    split_side    TEXT CHECK (split_side IN ('left', 'right')),
+    number_floor  INTEGER NOT NULL DEFAULT 0,        -- 勘误号不得回落到此值及以下
     created_at    TEXT NOT NULL DEFAULT (datetime('now'))
 );
 CREATE TABLE IF NOT EXISTS entities (
@@ -77,8 +83,24 @@ def init_db() -> None:
         os.makedirs(directory, exist_ok=True)
     conn = connect()
     conn.executescript(SCHEMA)
+    _migrate(conn)
     conn.commit()
     conn.close()
+
+
+def _migrate(conn: sqlite3.Connection) -> None:
+    """给旧库补上拆稿所需列（CREATE TABLE IF NOT EXISTS 不会改已有表）。"""
+    cols = {r["name"] for r in conn.execute("PRAGMA table_info(documents)")}
+    additions = {
+        "status": "TEXT NOT NULL DEFAULT 'active'"
+                  " CHECK (status IN ('active', 'split'))",
+        "split_from": "INTEGER REFERENCES documents(id)",
+        "split_side": "TEXT CHECK (split_side IN ('left', 'right'))",
+        "number_floor": "INTEGER NOT NULL DEFAULT 0",
+    }
+    for name, ddl in additions.items():
+        if name not in cols:
+            conn.execute(f"ALTER TABLE documents ADD COLUMN {name} {ddl}")
 
 
 def connect() -> sqlite3.Connection:
@@ -119,11 +141,14 @@ def correction_texts(conn: sqlite3.Connection, doc_id: int) -> dict[int, str]:
 
 
 def next_correction_number(conn: sqlite3.Connection, doc_id: int) -> int:
+    """下一个可用勘误号：文档内已用最大号 + 1，且不低于拆稿继承的号段下界。"""
     row = conn.execute(
-        "SELECT COALESCE(MAX(number), 0) + 1 AS n FROM corrections WHERE document_id = ?",
-        (doc_id,),
+        "SELECT MAX((SELECT COALESCE(MAX(number), 0) FROM corrections"
+        "            WHERE document_id = ?),"
+        "           (SELECT number_floor FROM documents WHERE id = ?)) AS n",
+        (doc_id, doc_id),
     ).fetchone()
-    return row["n"]
+    return (row["n"] or 0) + 1
 
 
 def active_conflicts_against(conn: sqlite3.Connection, doc_id: int, number: int) -> list[int]:

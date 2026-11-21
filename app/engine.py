@@ -191,3 +191,114 @@ def edit_touches_span(s: int, e: int, has_text: bool, ca: int, cb: int) -> bool:
     if has_text and s == e and ca < s < cb:
         return True
     return False
+
+
+# ---------------------------------------------------------------- 拆稿
+
+def original_span_for_range(pieces: list[dict], s: int, e: int) -> tuple[int, int] | None:
+    """当前版非空区间 [s, e) 若恰好对应连续原文，返回原文区间 (a, b)。
+
+    要求区间内每个字符都来自 orig 片段，且这些片段引用的原文偏移首尾
+    相接（无插入、无删除留下的缺口）。否则返回 None。
+    """
+    total = total_length(pieces)
+    if not (0 <= s < e <= total):
+        return None
+    pos = 0
+    span_start = None
+    expected = None
+    for p in pieces:
+        plen = p["b"] - p["a"]
+        ps, pe = pos, pos + plen
+        if plen == 0:
+            # 零长接缝落在区间内部说明原文在这里被删过，不再是连续原文；
+            # 落在 [s, e) 两端则只是边界标记，不影响分隔文字。
+            if s < ps < e:
+                return None
+            pos = pe
+            continue
+        lo, hi = max(ps, s), min(pe, e)
+        if lo < hi:
+            if p["kind"] != "orig":
+                return None
+            offset = p["a"] + (lo - ps)
+            if span_start is None:
+                span_start = expected = offset
+            elif offset != expected:
+                return None
+            expected += hi - lo
+        pos = pe
+    if span_start is None:
+        return None
+    return span_start, expected
+
+
+def _split_at(pieces: list[dict], pos: int, zero_left: bool) -> tuple[list[dict], list[dict]]:
+    """在当前位置 pos 把片段表切成左右两段。
+
+    零长片段（接缝或零长插入）恰好落在切点时：zero_left 为真归左段，
+    否则归右段。
+    """
+    if not (0 <= pos <= total_length(pieces)):
+        raise ValueError("invalid split position")
+    left: list[dict] = []
+    right: list[dict] = []
+    cur = 0
+    for p in pieces:
+        plen = p["b"] - p["a"]
+        ps, pe = cur, cur + plen
+        if plen == 0:
+            if ps < pos or (ps == pos and zero_left):
+                left.append(dict(p))
+            else:
+                right.append(dict(p))
+        elif pe <= pos:
+            left.append(dict(p))
+        elif ps >= pos:
+            right.append(dict(p))
+        else:
+            cut = p["a"] + (pos - ps)
+            left.append(piece(p["kind"], p["src"], p["a"], cut))
+            right.append(piece(p["kind"], p["src"], cut, p["b"]))
+        cur = pe
+    return left, right
+
+
+def split_pieces(pieces: list[dict], s: int, e: int) -> tuple[list[dict], list[dict]]:
+    """去掉当前版 [s, e)（分隔文字）后，返回左右两侧的片段表。
+
+    调用方须先确认 [s, e) 对应连续原文；这里不再重复判定，但会检查
+    切分后的长度是否与区间吻合。
+    """
+    total = total_length(pieces)
+    if not (0 <= s < e <= total):
+        raise ValueError("invalid split range")
+    left, rest = _split_at(pieces, s, zero_left=True)
+    _separator, right = _split_at(rest, e - s, zero_left=False)
+    if total_length(left) != s or total_length(right) != total - e:
+        raise InvariantError("split produced unexpected lengths")
+    return left, right
+
+
+def shift_orig(pieces: list[dict], delta: int) -> list[dict]:
+    """平移片段表中的原文坐标（非 orig 片段保持不变）。"""
+    out = []
+    for p in pieces:
+        q = dict(p)
+        if q["kind"] == "orig":
+            q["a"] += delta
+            q["b"] += delta
+        out.append(q)
+    return out
+
+
+def locate_sources(pieces: list[dict]) -> dict[int, list[tuple[int, int]]]:
+    """返回每个勘误号在当前版片段表中的位置区间（接缝为零长区间）。"""
+    out: dict[int, list[tuple[int, int]]] = {}
+    pos = 0
+    for p in pieces:
+        plen = p["b"] - p["a"]
+        if p["kind"] in ("ins", "seam") and p["src"] is not None:
+            out.setdefault(p["src"], []).append((pos, pos + plen))
+        pos += plen
+    return out

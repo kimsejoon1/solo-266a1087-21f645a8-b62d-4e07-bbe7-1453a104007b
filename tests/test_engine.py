@@ -177,3 +177,69 @@ class TouchSpanTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class SplitTest(unittest.TestCase):
+    def test_original_span_simple(self):
+        pieces = [engine.piece("orig", None, 0, 10)]
+        self.assertEqual(engine.original_span_for_range(pieces, 2, 5), (2, 5))
+
+    def test_original_span_rejects_inserted(self):
+        pieces = [engine.piece("orig", None, 0, 5),
+                  engine.piece("ins", 1, 0, 2),
+                  engine.piece("orig", None, 5, 10)]
+        self.assertIsNone(engine.original_span_for_range(pieces, 2, 7))
+
+    def test_original_span_rejects_deletion_gap_inside(self):
+        pieces = [engine.piece("orig", None, 0, 3),
+                  engine.piece("seam", 1, 0, 0),
+                  engine.piece("orig", None, 5, 10)]
+        self.assertIsNone(engine.original_span_for_range(pieces, 1, 6))
+        # 接缝落在区间边界上不算断开
+        self.assertEqual(engine.original_span_for_range(pieces, 3, 5), (5, 7))
+
+    def test_split_pieces_on_original(self):
+        pieces = [engine.piece("orig", None, 0, 10)]
+        left, right = engine.split_pieces(pieces, 3, 6)
+        self.assertEqual(render(left, "ABCDEFGHIJ"), "ABC")
+        self.assertEqual(render(right, "ABCDEFGHIJ"), "GHIJ")
+        self.assertEqual(engine.total_length(left), 3)
+        self.assertEqual(engine.total_length(right), 4)
+
+    def test_split_pieces_keeps_insertions_on_their_side(self):
+        pieces = [engine.piece("orig", None, 0, 4),
+                  engine.piece("ins", 1, 0, 2),
+                  engine.piece("orig", None, 4, 10)]
+        # 当前版：ABCD + XY + EFGHIJ，分隔取 [6, 8) = "EF"
+        left, right = engine.split_pieces(pieces, 6, 8)
+        self.assertEqual(render(left, "ABCDEFGHIJ", {1: "XY"}), "ABCDXY")
+        self.assertEqual(render(right, "ABCDEFGHIJ", {1: "XY"}), "GHIJ")
+
+    def test_shift_orig_only_moves_original_pieces(self):
+        pieces = [engine.piece("orig", None, 4, 6),
+                  engine.piece("ins", 1, 0, 2),
+                  engine.piece("seam", 2, 0, 0)]
+        out = engine.shift_orig(pieces, -4)
+        self.assertEqual([(p["kind"], p["a"], p["b"]) for p in out], [
+            ("orig", 0, 2), ("ins", 0, 2), ("seam", 0, 0)])
+
+    def test_locate_sources_reports_positions(self):
+        pieces = [engine.piece("orig", None, 0, 2),
+                  engine.piece("ins", 1, 0, 3),
+                  engine.piece("orig", None, 2, 4),
+                  engine.piece("seam", 2, 0, 0)]
+        loc = engine.locate_sources(pieces)
+        self.assertEqual(loc[1], [(2, 5)])
+        self.assertEqual(loc[2], [(7, 7)])
+
+    def test_split_at_seam_boundary(self):
+        # 删除在分隔文字之外留下的接缝，正好落在分隔区间边界
+        pieces = [engine.piece("orig", None, 0, 2),
+                  engine.piece("seam", 1, 0, 0),
+                  engine.piece("orig", None, 4, 10)]
+        # 当前版：AB + 接缝 + EFGHIJ；分隔取 [2, 5) = "EFG"，接缝归左岸
+        left, right = engine.split_pieces(pieces, 2, 5)
+        self.assertEqual(render(left, "ABCDEFGHIJ"), "AB")
+        self.assertEqual(render(right, "ABCDEFGHIJ"), "HIJ")
+        self.assertEqual(engine.total_length(left), 2)
+        self.assertEqual(engine.total_length(right), 3)

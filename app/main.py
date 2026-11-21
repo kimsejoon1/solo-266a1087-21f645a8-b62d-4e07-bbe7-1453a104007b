@@ -8,6 +8,8 @@
 - GET    /documents/{doc_id}/corrections             勘误流水
 - GET    /documents/{doc_id}/entities                实体检索（kind / q 过滤）
 - GET    /documents/{doc_id}/entities/{number}       单个实体
+- POST   /documents/{doc_id}/split                   拆稿：按分隔文字拆成两份新稿
+- GET    /documents/{doc_id}/archive                 旧稿回查（正文/标注/勘误/新稿号）
 """
 
 from __future__ import annotations
@@ -17,7 +19,7 @@ from typing import Literal, Optional
 
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, Field
+from pydantic import AliasChoices, BaseModel, Field
 
 from . import db, service
 
@@ -80,6 +82,18 @@ class CorrectionIn(BaseModel):
     text: str = Field(default="", description="替换文本；区间为空即插入，文本为空即删除")
 
 
+class SplitIn(BaseModel):
+    revision: int = Field(
+        ge=0, validation_alias=AliasChoices("revision", "version"),
+        description="所见版号；计算期间版号已变则本次拆分不生效")
+    start: int = Field(
+        ge=0, validation_alias=AliasChoices("start", "separator_start"),
+        description="分隔文字在当前版中的起点（含）")
+    end: int = Field(
+        ge=0, validation_alias=AliasChoices("end", "separator_end"),
+        description="分隔文字在当前版中的终点（不含）")
+
+
 # ---------------------------------------------------------------- 异常映射
 
 @app.exception_handler(service.NotFoundError)
@@ -98,6 +112,15 @@ async def conflict_handler(request, exc: service.ConflictError):
     return JSONResponse(
         status_code=409,
         content={"detail": str(exc), "conflicts": exc.conflicts},
+    )
+
+
+@app.exception_handler(service.RevisionMismatchError)
+async def revision_mismatch_handler(request, exc: service.RevisionMismatchError):
+    # 所见版号已变：本次拆稿不生效，不产生任何新稿
+    return JSONResponse(
+        status_code=409,
+        content={"detail": str(exc), "current_revision": exc.revision},
     )
 
 
@@ -154,3 +177,27 @@ def entity(doc_id: int, number: int):
         if item["number"] == number:
             return item
     raise HTTPException(status_code=404, detail=f"实体编号不存在: {number}")
+
+
+# ---------------------------------------------------------------- 拆稿
+
+def _split(doc_id: int, payload: SplitIn) -> dict:
+    """两阶段：只读事务里完成全部计算，写事务里校验版号后落库。
+
+    计算期间原稿仍可接受勘误/撤回；若因此版号变化，提交阶段拒绝，
+    本次拆分不生效（返回 409），旧稿与两份新稿都不会出现半成品。
+    """
+    plan = _read(service.plan_split, doc_id, payload.revision,
+                 payload.start, payload.end)
+    return _write(service.commit_split, plan)
+
+
+@app.post("/documents/{doc_id}/split", status_code=201)
+def split_document(doc_id: int, payload: SplitIn):
+    return _split(doc_id, payload)
+
+
+@app.get("/documents/{doc_id}/archive")
+def document_archive(doc_id: int):
+    """旧稿回查：凭原号返回正文、标注、勘误和两个新稿号。"""
+    return _read(service.get_split_archive, doc_id)
